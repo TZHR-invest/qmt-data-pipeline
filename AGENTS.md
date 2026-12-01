@@ -132,3 +132,21 @@ find /mnt/d/qmt_data_parquet/tick_parquet -maxdepth 2 -name "$(date +%Y-%m-%d).p
 `data_wait_seconds=5`）+ 逐只读合并 + 三重校验 + 备份。⚠️ 必须用它的批量路径：
 模块级 `download_history_data2` 不吃 `chunk_size`/`data_wait_seconds`，逐只补无源票会
 每票白等 60 s。用法与纪律写在脚本头部。
+
+## ⚠️ 2026-12-01 归并熔断：连续非 ok 就停手，别把「等 60 秒」乘上几千只
+
+（事故量化与取证 → meshdeck 仓 `docs/machines/trade-pc-data-pipeline.md` §13.37；本节只写操作规矩）
+
+- 背景：11-27 tick 有 **753 只**票取不到数据，每只走 `download_history_data` 吃 `data_wait_seconds` 默认
+  **60 s** 才返回空；主循环之后那段 retry 又把同一批各等一遍 ⇒ tick 从 1.9h 涨到 **5.2h**，11-27 的 1m
+  同形态空转 **29 h** 只落 4 个文件。
+- 现行实现（`update_all_tick_mp.py` / `update_all_1m_mp.py`，只动父进程计数与流程，`process_stock` 不变）：
+  · **熔断 A**：连续 `PIPE_ABORT_CONSEC`（默认 40）只非 ok（fail/empty）⇒ 中止本轮、**跳过 retry**、
+    写 `logs/archive_abort_<date>.json`、`exit 2`（与"有失败"的 exit 1 区分开）。
+  · **熔断 B**：进 retry 前非 ok 比例 > `PIPE_ABORT_RETRY_RATIO`（默认 5%）且数量 > 50 ⇒ 同样跳过 retry。
+  · 正常交易日非 ok 只有 0–4 只 ⇒ 两条都不触发，**行为与改动前一致**；`PIPE_ABORT_CONSEC=0` 整体关闭。
+- 解读：见到 `archive_abort_<date>.json` 或 `[ALERT] … 熔断中止` 就是"数据源/桥当时不可用"。
+  **别在原地重试**：按 `backfill_day.bat` 的窗口（15:00-15:59 或 ≥17:55）补跑；11-27 实证数据要等
+  客户端自重启（20:50 / 08:50）之后才拿得到（那批文件的 mtime 是 20:57-21:13）。
+- 反向提醒：**`exit 1`（有失败/空读）与 `exit 2`（熔断中止）含义不同**，不要混用来判断"跑没跑完"；
+  真正判据始终是当天产物数（`find … -name '<date>.parquet' | wc -l`）。
