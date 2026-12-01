@@ -190,7 +190,7 @@ def main():
         """熔断留痕 —— 给 08:40 开盘前自检读（只写 logs/，不动任何数据）。"""
         import json as _json
         try:
-            _p = os.path.join(_HERE, "logs", "archive_abort_%s.json" % today_dash)
+            _p = os.path.join(_HERE, "logs", "archive_abort_%s_%s.json" % (today_dash, stage))
             _d = {"stage": stage, "date": today_dash,
                   "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                   "reason": reason, "counts": counts, "workers": args.workers}

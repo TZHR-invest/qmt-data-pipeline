@@ -142,10 +142,10 @@ find /mnt/d/qmt_data_parquet/tick_parquet -maxdepth 2 -name "$(date +%Y-%m-%d).p
   同形态空转 **29 h** 只落 4 个文件。
 - 现行实现（`update_all_tick_mp.py` / `update_all_1m_mp.py`，只动父进程计数与流程，`process_stock` 不变）：
   · **熔断 A**：连续 `PIPE_ABORT_CONSEC`（默认 40）只非 ok（fail/empty）⇒ 中止本轮、**跳过 retry**、
-    写 `logs/archive_abort_<date>.json`、`exit 2`（与"有失败"的 exit 1 区分开）。
+    写 `logs/archive_abort_<date>_<stage>.json`、`exit 2`（与"有失败"的 exit 1 区分开）。
   · **熔断 B**：进 retry 前非 ok 比例 > `PIPE_ABORT_RETRY_RATIO`（默认 5%）且数量 > 50 ⇒ 同样跳过 retry。
   · 正常交易日非 ok 只有 0–4 只 ⇒ 两条都不触发，**行为与改动前一致**；`PIPE_ABORT_CONSEC=0` 整体关闭。
-- 解读：见到 `archive_abort_<date>.json` 或 `[ALERT] … 熔断中止` 就是"数据源/桥当时不可用"。
+- 解读：见到 `archive_abort_<date>_<stage>.json` 或 `[ALERT] … 熔断中止` 就是"数据源/桥当时不可用"。
   **别在原地重试**：按 `backfill_day.bat` 的窗口（15:00-15:59 或 ≥17:55）补跑；11-27 实证数据要等
   客户端自重启（20:50 / 08:50）之后才拿得到（那批文件的 mtime 是 20:57-21:13）。
 - 反向提醒：**`exit 1`（有失败/空读）与 `exit 2`（熔断中止）含义不同**，不要混用来判断"跑没跑完"；
