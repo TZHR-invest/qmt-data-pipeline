@@ -155,6 +155,14 @@ if __name__ == "__main__":
     PIPE_WAVE_PAUSE = float(os.environ.get("PIPE_WAVE_PAUSE_SECONDS", "0") or 0)
     PIPE_WAVE_PER = int(os.environ.get("PIPE_WAVE_PER_WORKER", "2") or 2)
 
+    # ── 2026-12-01 熔断（AGENTS 之外的运维事故：见 meshdeck docs/trade-pc-data-pipeline.md §13.37）
+    #    A：连续 PIPE_ABORT_CONSEC 只非 ok（fail/empty）⇒ 判「数据源/桥不可用」⇒ 立刻中止本轮；
+    #    B：进 retry 段前非 ok 比例 > PIPE_ABORT_RETRY_RATIO 且数量 > 50 ⇒ 跳过 retry
+    #       （retry 只是把同一批空票各再等一遍 —— 11-27 实测白烧 3.5 h，一只都没补回来）。
+    #    判据只用结果计数，不做子串/正则；0 = 关闭。
+    PIPE_ABORT_CONSEC = int(os.environ.get("PIPE_ABORT_CONSEC", "40") or 0)
+    PIPE_ABORT_RETRY_RATIO = float(os.environ.get("PIPE_ABORT_RETRY_RATIO", "0.05") or 0)
+
     # 2026-10-16: out root overridable via PIPE_OUT_BASE (默认与原来完全一致, 生产零变化).
     #   为什么加：`--limit` 本就是"测试用"开关，而 out 根目录写死 ⇒ 盘中用生产脚本压测
     #   会把当天（只剩集合竞价）的假文件写进**生产目录**，生产侧的 "skip if exists"
@@ -199,6 +207,22 @@ if __name__ == "__main__":
     end = today_ymd
     today_dash = today.strftime("%Y-%m-%d")
 
+    def _write_abort_state(stage, reason, counts, extra=None):
+        """熔断留痕 —— 给 08:40 开盘前自检读（只写 logs/，不动任何数据）。"""
+        import json as _json
+        try:
+            _p = os.path.join(_HERE, "logs", "archive_abort_%s.json" % today_dash)
+            _d = {"stage": stage, "date": today_dash,
+                  "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                  "reason": reason, "counts": counts, "workers": args.workers}
+            if extra:
+                _d.update(extra)
+            with open(_p, "w", encoding="utf-8") as _f:
+                _json.dump(_d, _f, ensure_ascii=False)
+            print("[ABORT-STATE] %s" % _p)
+        except Exception as exc:
+            print("[WARN] 写熔断状态失败: %s" % exc)
+
     print(f"{len(stocks)} stocks, {args.workers} workers, updating tick data...")
 
     worker_args = [
@@ -213,6 +237,8 @@ if __name__ == "__main__":
     retry_codes = []
 
     _cnt = [0, 0, 0, 0]          # ok, fail, skip, empty (module scope: no nonlocal)
+    _bad_run = [0]               # 连续非 ok 计数（熔断 A 用）
+    _aborted = [False]
 
     def _account(status, code):
         if status == "ok":
@@ -225,6 +251,13 @@ if __name__ == "__main__":
             retry_codes.append(code)
         else:
             _cnt[2] += 1
+        # 熔断 A：连续非 ok（ok/skip 重置计数）
+        if status in ("ok", "skip"):
+            _bad_run[0] = 0
+        else:
+            _bad_run[0] += 1
+            if PIPE_ABORT_CONSEC > 0 and _bad_run[0] >= PIPE_ABORT_CONSEC:
+                _aborted[0] = True
 
     from tqdm import tqdm
     with Pool(processes=args.workers) as pool:
@@ -239,7 +272,11 @@ if __name__ == "__main__":
                     _chunk = worker_args[_i:_i + _wave]
                     for status, code in pool.map(process_stock, _chunk):
                         _account(status, code)
+                        if _aborted[0]:
+                            break
                     _bar.update(len(_chunk))
+                    if _aborted[0]:
+                        break
                     time.sleep(PIPE_WAVE_PAUSE)
             finally:
                 _bar.close()
@@ -247,7 +284,38 @@ if __name__ == "__main__":
             for status, code in tqdm(pool.imap_unordered(process_stock, worker_args),
                                      total=len(stocks), desc="Tick(MP)", unit="stock"):
                 _account(status, code)
+                if _aborted[0]:
+                    break
     ok, fail, skip, empty = _cnt
+
+    # ── 熔断出口（A：本已中止；B：非 ok 比例异常 ⇒ 跳过 retry）───────────────
+    _bad_total = fail + empty
+    _bad_ratio = _bad_total / float(len(stocks) or 1)
+    _counts = {"ok": ok, "fail": fail, "skip": skip, "empty": empty}
+    if _aborted[0]:
+        _write_abort_state(
+            "tick",
+            "连续非 ok >= %d 只（数据源/桥疑似不可用，已中止本轮）" % PIPE_ABORT_CONSEC,
+            _counts, {"consecutive_bad": _bad_run[0],
+                      "processed": ok + fail + skip + empty, "total": len(stocks)})
+        print("\n[ALERT] tick 熔断中止：连续 %d 只非 ok（阈值 %d），只处理了 %d/%d 只"
+              " —— 跳过 retry（同样的票只会得到同样的结果）"
+              % (_bad_run[0], PIPE_ABORT_CONSEC, ok + fail + skip + empty, len(stocks)))
+        _sys.exit(2)
+    if (PIPE_ABORT_RETRY_RATIO > 0 and _bad_total > 50
+            and _bad_ratio > PIPE_ABORT_RETRY_RATIO):
+        _write_abort_state(
+            "tick",
+            "非 ok 比例 %.1f%% > %.0f%%（%d/%d，跳过 retry）"
+            % (_bad_ratio * 100, PIPE_ABORT_RETRY_RATIO * 100, _bad_total, len(stocks)),
+            _counts, {"total": len(stocks)})
+        print("\n[ALERT] tick 非 ok %.1f%%（%d/%d，阈值 %.0f%%）⇒ 判「数据源/桥不可用」，"
+              "**跳过 retry**（11-27 实测：那一段白烧 3.5 h）"
+              % (_bad_ratio * 100, _bad_total, len(stocks), PIPE_ABORT_RETRY_RATIO * 100))
+        print("Done! OK=%d Skip=%d Fail=%d Empty=%d Retry=0 Recovered=0 "
+              "(retry skipped by breaker) Elapsed=%.0fs"
+              % (ok, skip, fail, empty, (datetime.now() - t0).total_seconds()))
+        _sys.exit(2)
 
     # 2026-09-16: 失败/空读有界补跑一遍（原实现混进 skip => 静默漏数据）
     recovered = still_fail = still_empty = 0

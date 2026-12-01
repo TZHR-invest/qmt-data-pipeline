@@ -80,9 +80,9 @@ rem ---- stage 1: tick ----
 rem read-first OFF, same as production scheduled_tick.bat.
 set "PIPE_READ_FIRST=0"
 echo [%DATE% %TIME%] stage tick start>>"%BLOG%"
-"%PY%" "%REPO%\update_all_tick_mp.py" --workers 4>>"%TLOG%" 2>&1
+"%PY%" "%REPO%\update_all_tick_mp.py" --workers 4 >>"%TLOG%" 2>&1
 set "RC_TICK=%ERRORLEVEL%"
-echo [%DATE% %TIME%] stage tick returned rc=%RC_TICK%>>"%BLOG%"
+echo [%DATE% %TIME%] stage tick returned rc=%RC_TICK% >>"%BLOG%"
 
 rem ---- stage 2: 1m ----
 rem read-first OFF too: this day's 1m was never archived, local hit rate is
@@ -90,9 +90,9 @@ rem unknown and one miss costs ~5.8s/code (~9h for 5563). download+read is
 rem the measured 720s baseline and is deterministic.
 set "PIPE_READ_FIRST=0"
 echo [%DATE% %TIME%] stage 1m start>>"%BLOG%"
-"%PY%" "%REPO%\update_all_1m_mp.py" --workers 4>>"%OLOG%" 2>&1
+"%PY%" "%REPO%\update_all_1m_mp.py" --workers 4 >>"%OLOG%" 2>&1
 set "RC_1M=%ERRORLEVEL%"
-echo [%DATE% %TIME%] stage 1m returned rc=%RC_1M%>>"%BLOG%"
+echo [%DATE% %TIME%] stage 1m returned rc=%RC_1M% >>"%BLOG%"
 
 echo [%DATE% %TIME%] backfill finished (tick=%RC_TICK% 1m=%RC_1M%)>>"%BLOG%"
 if not "%RC_TICK%"=="0" exit /b %RC_TICK%
